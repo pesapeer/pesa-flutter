@@ -1,6 +1,6 @@
 name: pesa_checkout
 description: Pesa Checkout for Flutter. Native card fields that post straight to checkout.pesa.co, 3-D Secure in a page inside the app.
-version: 0.4.0
+version: 0.5.0
 homepage: https://pesa.co
 repository: https://github.com/pesapeer/pesa-flutter
 issue_tracker: https://github.com/pesapeer/pesa-flutter/issues

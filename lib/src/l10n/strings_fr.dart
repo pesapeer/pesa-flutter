@@ -45,6 +45,8 @@ const stringsFr = <String, String>{
   'error.timeout': 'Le paiement est toujours en cours de traitement. Vérifiez auprès du commerçant avant de payer à nouveau.',
   'error.challenge_unavailable': 'La page d’authentification de votre banque n’a pas pu s’ouvrir.',
   'error.challenge_cancelled': 'L’authentification bancaire a été annulée. Réessayez pour finaliser le paiement.',
+  'error.wallet_cancelled': 'Le paiement a été annulé. Réessayez ou choisissez un autre moyen de paiement.',
+  'error.wallet_unavailable': 'Ce moyen de paiement n’est pas disponible pour le moment. Choisissez-en un autre.',
   'error.generic': 'Le paiement n’a pas pu aboutir. Réessayez.',
   'currency.GBP': '£',
   'currency.EUR': '€',

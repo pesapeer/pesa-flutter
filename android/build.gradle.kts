@@ -26,6 +26,10 @@ android {
     }
 }
 
+dependencies {
+    implementation("com.google.android.gms:play-services-wallet:20.0.0")
+}
+
 kotlin {
     compilerOptions {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)

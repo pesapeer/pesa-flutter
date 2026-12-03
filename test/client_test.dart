@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -118,6 +119,37 @@ void main() {
     expect(body['email'], 'jo@example.com');
     expect(body.containsKey('saveCard'), isFalse);
     expect(edge.polls, 2);
+  });
+
+  group('device ID', () {
+    setUp(() {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(PesaSecureScreen.channel, (call) async => call.method == 'deviceId' ? 'install-1' : null);
+    });
+    tearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(PesaSecureScreen.channel, null);
+    });
+
+    PesaCheckout withSignals(FakeEdge edge, {required bool on}) => PesaCheckout(
+          checkoutUrl: 'https://checkout.test',
+          httpClient: edge.client(),
+          challenge: FakePresenter(),
+          pollInterval: Duration.zero,
+          fraudSignals: on,
+        );
+
+    test('is sent with a card', () async {
+      final edge = FakeEdge([session(state: 'settled', attempt: {'state': 'captured'})]);
+      await withSignals(edge, on: true).payWithCard(intent, secret, card());
+      expect((jsonDecode(edge.requests.first.body) as Map)['deviceId'], 'install-1');
+    });
+
+    test('is not sent when fraudSignals is false', () async {
+      final edge = FakeEdge([session(state: 'settled', attempt: {'state': 'captured'})]);
+      await withSignals(edge, on: false).payWithCard(intent, secret, card());
+      expect((jsonDecode(edge.requests.first.body) as Map).containsKey('deviceId'), isFalse);
+    });
   });
 
   test('saveCard is sent only when asked', () async {
@@ -295,11 +327,291 @@ void main() {
     );
   });
 
-  test('wallets are not available yet', () {
-    final c = PesaCheckout(
-      surface: PesaChallengeSurface.browser,
-      httpClient: MockClient((_) async => http.Response('', 404)),
-    );
-    expect(() => c.payWithWallet(intent, secret, WalletKind.applePay), throwsUnimplementedError);
+  group('wallets', () {
+    const walletIntent = 'in_1';
+    const walletToken = 'eyJ3YWxsZXQiOiJ0b2tlbi1zZWNyZXQifQ==';
+
+    Map<String, Object?> walletSession({
+      String state = 'open',
+      Map<String, Object?>? attempt,
+      List<String> methods = const ['card', 'apple_pay', 'google_pay'],
+    }) =>
+        {
+          ...session(state: state, attempt: attempt),
+          'intentId': walletIntent,
+          'methods': methods,
+          'wallets': {
+            'applePay': {
+              'countryCode': 'GB',
+              'supportedNetworks': ['visa', 'masterCard'],
+              'merchantCapabilities': ['supports3DS'],
+            },
+            'googlePay': {
+              'environment': 'TEST',
+              'countryCode': 'GB',
+              'merchantName': 'Pesa',
+              'gatewayId': 'tribe',
+              'gatewayMerchantId': 'm-1',
+              'allowedCardNetworks': ['VISA', 'MASTERCARD'],
+            },
+          },
+        };
+
+    WalletAuthorization authorization({String payerName = 'Jo Bloggs'}) => WalletAuthorization(
+          token: walletToken,
+          payerName: payerName,
+          payerCountry: 'gb',
+          cardBrand: 'visa',
+          cardLast4: '1881',
+        );
+
+    /// A wallet edge: GET session answers [sessions] in turn, POST /wallet
+    /// answers [walletAnswer] or the first session.
+    ({List<http.Request> requests, http.Client client}) walletEdge(
+      List<Map<String, Object?>> sessions, {
+      http.Response? walletAnswer,
+    }) {
+      final requests = <http.Request>[];
+      var gets = 0;
+      final client = MockClient((req) async {
+        requests.add(req);
+        if (req.method == 'GET' && req.url.path == '/c/$walletIntent/session') {
+          final i = gets.clamp(0, sessions.length - 1);
+          gets++;
+          return http.Response(jsonEncode(sessions[i]), 200);
+        }
+        if (req.method == 'POST' && req.url.path == '/c/$walletIntent/wallet') {
+          return walletAnswer ?? http.Response(jsonEncode(sessions.last), 202);
+        }
+        return http.Response('not found', 404);
+      });
+      return (requests: requests, client: client);
+    }
+
+    PesaCheckout walletCheckout(http.Client client, PesaWalletSheet sheet) => PesaCheckout(
+          checkoutUrl: 'https://checkout.test',
+          httpClient: client,
+          challenge: FakePresenter(),
+          pollInterval: Duration.zero,
+          applePayMerchantId: 'merchant.co.pesa.test',
+          walletSheet: sheet,
+          fraudSignals: false,
+        );
+
+    test('payWithWallet posts base64 token, payer and card to /wallet then follows', () async {
+      final edge = walletEdge(
+        [
+          walletSession(),
+          walletSession(attempt: {'state': 'pending'}),
+          walletSession(state: 'settled', attempt: {'state': 'captured', 'card': {'brand': 'visa', 'last4': '1881'}}),
+        ],
+        walletAnswer: http.Response(jsonEncode(walletSession(attempt: {'state': 'pending'})), 202),
+      );
+      final sheet = FakeWalletSheet(answer: authorization());
+      final r = await walletCheckout(edge.client, sheet)
+          .payWithWallet(walletIntent, secret, WalletKind.applePay, email: ' jo@example.com ');
+      expect(r.isSuccess, isTrue);
+      expect(sheet.opened, [WalletKind.applePay]);
+      expect(sheet.merchantIds, ['merchant.co.pesa.test']);
+      final post = edge.requests.singleWhere((r) => r.method == 'POST');
+      expect(post.url.path, '/c/in_1/wallet');
+      final body = jsonDecode(post.body) as Map<String, dynamic>;
+      expect(body.keys.toSet(), {'clientSecret', 'wallet', 'token', 'payer', 'card'});
+      expect(body['clientSecret'], secret);
+      expect(body['wallet'], 'apple_pay');
+      expect(body['token'], walletToken);
+      expect(body['payer'], {'name': 'Jo Bloggs', 'country': 'GB', 'email': 'jo@example.com'});
+      expect(body['card'], {'brand': 'visa', 'last4': '1881'});
+      // One read before the sheet, then polls until captured.
+      expect(edge.requests.where((r) => r.method == 'GET').length, 3);
+      expect(r.attempt?.last4, '1881');
+    });
+
+    test('payWithWallet sends the device ID as card payments do', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(PesaSecureScreen.channel, (call) async => call.method == 'deviceId' ? 'install-1' : null);
+      addTearDown(() => messenger.setMockMethodCallHandler(PesaSecureScreen.channel, null));
+      final edge = walletEdge([walletSession(), walletSession(state: 'settled', attempt: {'state': 'captured'})]);
+      await PesaCheckout(
+        checkoutUrl: 'https://checkout.test',
+        httpClient: edge.client,
+        challenge: FakePresenter(),
+        pollInterval: Duration.zero,
+        walletSheet: FakeWalletSheet(answer: authorization()),
+      ).payWithWallet(walletIntent, secret, WalletKind.googlePay);
+      final body = jsonDecode(edge.requests.singleWhere((r) => r.method == 'POST').body) as Map;
+      expect(body['wallet'], 'google_pay');
+      expect(body['deviceId'], 'install-1');
+      expect((body['payer'] as Map).containsKey('email'), isFalse);
+    });
+
+    test('payWithWallet throws wallet_unavailable when the session does not offer it, sheet never opened', () async {
+      final edge = walletEdge([walletSession(methods: ['card', 'google_pay'])]);
+      final sheet = FakeWalletSheet(answer: authorization());
+      await expectLater(
+        walletCheckout(edge.client, sheet).payWithWallet(walletIntent, secret, WalletKind.applePay),
+        throwsA(isA<PesaCheckoutException>().having((e) => e.code, 'code', 'wallet_unavailable')),
+      );
+      expect(sheet.opened, isEmpty);
+      expect(edge.requests.where((r) => r.method == 'POST'), isEmpty);
+    });
+
+    test('payWithWallet throws wallet_cancelled when the sheet returns null, nothing posted', () async {
+      final edge = walletEdge([walletSession()]);
+      final sheet = FakeWalletSheet(answer: null);
+      await expectLater(
+        walletCheckout(edge.client, sheet).payWithWallet(walletIntent, secret, WalletKind.googlePay),
+        throwsA(isA<PesaCheckoutException>().having((e) => e.code, 'code', 'wallet_cancelled')),
+      );
+      expect(sheet.opened, [WalletKind.googlePay]);
+      expect(edge.requests.where((r) => r.method == 'POST'), isEmpty);
+    });
+
+    test('a sheet that fails on the platform is wallet_unavailable', () async {
+      final edge = walletEdge([walletSession()]);
+      final sheet = FakeWalletSheet(error: PlatformException(code: 'wallet_unavailable', message: 'No activity'));
+      await expectLater(
+        walletCheckout(edge.client, sheet).payWithWallet(walletIntent, secret, WalletKind.googlePay),
+        throwsA(isA<PesaCheckoutException>().having((e) => e.code, 'code', 'wallet_unavailable')),
+      );
+      expect(edge.requests.where((r) => r.method == 'POST'), isEmpty);
+    });
+
+    test('any other sheet error is wallet_unavailable without detail, and the next call works', () async {
+      final edge = walletEdge([walletSession(), walletSession(), walletSession(state: 'settled', attempt: {'state': 'captured'})]);
+      final sheet = FakeWalletSheet(error: StateError('odd native map'));
+      final c = walletCheckout(edge.client, sheet);
+      await expectLater(
+        c.payWithWallet(walletIntent, secret, WalletKind.applePay),
+        throwsA(isA<PesaCheckoutException>()
+            .having((e) => e.code, 'code', 'wallet_unavailable')
+            .having((e) => e.detail, 'detail', isNull)),
+      );
+      expect(edge.requests.where((r) => r.method == 'POST'), isEmpty);
+      // The busy flag was cleared: a later payment goes through.
+      sheet.error = null;
+      sheet.answer = authorization();
+      expect((await c.payWithWallet(walletIntent, secret, WalletKind.applePay)).isSuccess, isTrue);
+      expect(sheet.opened, hasLength(2));
+    });
+
+    test('a sheet error from isAvailable is wallet_unavailable', () async {
+      final s = CheckoutSession.fromJson(walletSession());
+      final sheet = FakeWalletSheet(availableError: StateError('odd native map'));
+      await expectLater(
+        walletCheckout(MockClient((_) async => http.Response('', 404)), sheet).canPayWithWallet(s, WalletKind.googlePay),
+        throwsA(isA<PesaCheckoutException>().having((e) => e.code, 'code', 'wallet_unavailable')),
+      );
+    });
+
+    test('payer name is collapsed and cut to 26', () async {
+      final edge = walletEdge([walletSession(), walletSession(state: 'settled', attempt: {'state': 'captured'})]);
+      await walletCheckout(edge.client, FakeWalletSheet(answer: authorization(payerName: ' Dr  Alexandria \n Montgomery-Featherstonehaugh ')))
+          .payWithWallet(walletIntent, secret, WalletKind.applePay);
+      final body = jsonDecode(edge.requests.singleWhere((r) => r.method == 'POST').body) as Map;
+      final name = (body['payer'] as Map)['name'] as String;
+      expect(name, 'Dr Alexandria Montgomery-F');
+      expect(name.length, 26);
+    });
+
+    test('a short name surfaces the gateway payer.name error', () async {
+      final edge = walletEdge(
+        [walletSession()],
+        walletAnswer: http.Response(
+          jsonEncode({'error': {'code': 'invalid_request', 'field': 'payer.name', 'message': 'payer.name must be 3 to 26 characters.'}}),
+          400,
+        ),
+      );
+      await expectLater(
+        walletCheckout(edge.client, FakeWalletSheet(answer: authorization(payerName: 'Jo')))
+            .payWithWallet(walletIntent, secret, WalletKind.applePay),
+        throwsA(isA<PesaCheckoutException>()
+            .having((e) => e.field, 'field', 'payer.name')
+            .having((e) => e.status, 'status', 400)),
+      );
+    });
+
+    test('second payWithWallet while one runs opens no second sheet', () async {
+      final edge = walletEdge([walletSession(), walletSession(state: 'settled', attempt: {'state': 'captured'})]);
+      final gate = Completer<WalletAuthorization?>();
+      final sheet = FakeWalletSheet(gate: gate);
+      final c = walletCheckout(edge.client, sheet);
+      final first = c.payWithWallet(walletIntent, secret, WalletKind.applePay);
+      await sheet.reached.future;
+      await expectLater(
+        c.payWithWallet(walletIntent, secret, WalletKind.applePay),
+        throwsA(isA<PesaCheckoutException>().having((e) => e.code, 'code', 'wallet_unavailable')),
+      );
+      expect(sheet.opened, hasLength(1));
+      gate.complete(authorization());
+      expect((await first).isSuccess, isTrue);
+      // Once it is over, the payer may pay again.
+      sheet.gate = null;
+      sheet.answer = authorization();
+      await c.payWithWallet(walletIntent, secret, WalletKind.applePay);
+      expect(sheet.opened, hasLength(2));
+    });
+
+    test('token is not in exception text', () async {
+      final edge = walletEdge(
+        [walletSession()],
+        walletAnswer: http.Response(jsonEncode({'error': {'code': 'wallet_declined', 'message': 'The wallet payment was refused.'}}), 402),
+      );
+      Object? caught;
+      try {
+        await walletCheckout(edge.client, FakeWalletSheet(answer: authorization()))
+            .payWithWallet(walletIntent, secret, WalletKind.googlePay);
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught, isA<PesaCheckoutException>());
+      final e = caught! as PesaCheckoutException;
+      for (final text in [e.toString(), e.message, e.detail ?? '']) {
+        expect(text, isNot(contains(walletToken)));
+        expect(text, isNot(contains(secret)));
+      }
+      expect(authorization().toString(), isNot(contains(walletToken)));
+    });
+
+    test('canPayWithWallet needs the session offer and the device', () async {
+      final s = CheckoutSession.fromJson(walletSession(methods: ['card', 'google_pay']));
+      final sheet = FakeWalletSheet(available: true);
+      final c = walletCheckout(MockClient((_) async => http.Response('', 404)), sheet);
+      expect(await c.canPayWithWallet(s, WalletKind.applePay), isFalse);
+      expect(await c.canPayWithWallet(s, WalletKind.googlePay), isTrue);
+      sheet.available = false;
+      expect(await c.canPayWithWallet(s, WalletKind.googlePay), isFalse);
+    });
   });
+}
+
+/// A wallet sheet that answers [answer], or waits on [gate], and records
+/// what it was asked to open.
+class FakeWalletSheet implements PesaWalletSheet {
+  FakeWalletSheet({this.answer, this.gate, this.error, this.availableError, this.available = true});
+
+  WalletAuthorization? answer;
+  Completer<WalletAuthorization?>? gate;
+  Object? error;
+  final Object? availableError;
+  bool available;
+  final opened = <WalletKind>[];
+  final merchantIds = <String?>[];
+  final reached = Completer<void>();
+
+  @override
+  Future<bool> isAvailable(WalletKind wallet, CheckoutSession session, {String? applePayMerchantId}) async {
+    if (availableError != null) throw availableError!;
+    return available;
+  }
+
+  @override
+  Future<WalletAuthorization?> authorize(WalletKind wallet, CheckoutSession session, {String? applePayMerchantId}) async {
+    opened.add(wallet);
+    merchantIds.add(applePayMerchantId);
+    if (!reached.isCompleted) reached.complete();
+    if (error != null) throw error!;
+    return gate != null ? gate!.future : answer;
+  }
 }

@@ -3,7 +3,96 @@ library;
 
 import 'card.dart';
 
-enum WalletKind { applePay, googlePay }
+/// A wallet the checkout may offer. [method] is its name in the session's
+/// `methods` and on the wire.
+enum WalletKind {
+  applePay('apple_pay'),
+  googlePay('google_pay');
+
+  const WalletKind(this.method);
+
+  /// `apple_pay` or `google_pay`.
+  final String method;
+}
+
+List<String> _strings(Object? v) => v is List ? v.whereType<String>().toList(growable: false) : const [];
+
+/// What the Apple Pay sheet needs from the session. None of it is secret.
+class ApplePayConfig {
+  const ApplePayConfig({
+    required this.countryCode,
+    this.supportedNetworks = const [],
+    this.merchantCapabilities = const [],
+  });
+
+  final String countryCode;
+
+  /// PassKit network names: visa, masterCard.
+  final List<String> supportedNetworks;
+  final List<String> merchantCapabilities;
+
+  factory ApplePayConfig.fromJson(Map<String, dynamic> j) => ApplePayConfig(
+        countryCode: j['countryCode'] as String? ?? '',
+        supportedNetworks: _strings(j['supportedNetworks']),
+        merchantCapabilities: _strings(j['merchantCapabilities']),
+      );
+}
+
+/// What the Google Pay sheet needs from the session. None of it is secret.
+class GooglePayConfig {
+  const GooglePayConfig({
+    required this.environment,
+    required this.countryCode,
+    required this.merchantName,
+    required this.gatewayId,
+    required this.gatewayMerchantId,
+    this.merchantId,
+    this.allowedCardNetworks = const [],
+  });
+
+  /// TEST or PRODUCTION.
+  final String environment;
+  final String countryCode;
+  final String merchantName;
+  final String gatewayId;
+  final String gatewayMerchantId;
+
+  /// Google's merchant ID. Null in TEST.
+  final String? merchantId;
+
+  /// Google Pay network names: VISA, MASTERCARD.
+  final List<String> allowedCardNetworks;
+
+  factory GooglePayConfig.fromJson(Map<String, dynamic> j) {
+    final merchantId = j['merchantId'] as String?;
+    return GooglePayConfig(
+      environment: j['environment'] as String? ?? 'TEST',
+      countryCode: j['countryCode'] as String? ?? '',
+      merchantName: j['merchantName'] as String? ?? '',
+      gatewayId: j['gatewayId'] as String? ?? '',
+      gatewayMerchantId: j['gatewayMerchantId'] as String? ?? '',
+      merchantId: merchantId == null || merchantId.isEmpty ? null : merchantId,
+      allowedCardNetworks: _strings(j['allowedCardNetworks']),
+    );
+  }
+}
+
+/// The session's `wallets`: the set-up of each wallet the checkout can take.
+class CheckoutWallets {
+  const CheckoutWallets({this.applePay, this.googlePay});
+
+  final ApplePayConfig? applePay;
+  final GooglePayConfig? googlePay;
+
+  factory CheckoutWallets.fromJson(Object? j) {
+    if (j is! Map<String, dynamic>) return const CheckoutWallets();
+    final apple = j['applePay'], google = j['googlePay'];
+    return CheckoutWallets(
+      applePay: apple is Map<String, dynamic> ? ApplePayConfig.fromJson(apple) : null,
+      googlePay: google is Map<String, dynamic> ? GooglePayConfig.fromJson(google) : null,
+    );
+  }
+}
 
 class CheckoutMerchant {
   const CheckoutMerchant({this.displayName = '', this.logoUrl = '', this.supportUrl = ''});
@@ -132,6 +221,7 @@ class CheckoutSession {
     this.savedCards = const [],
     this.savedCardSecurityCode = SavedCardSecurityCode.never,
     this.locale,
+    this.wallets = const CheckoutWallets(),
   });
 
   final String intentId;
@@ -162,6 +252,18 @@ class CheckoutSession {
   /// zh-Hans. Null when not set; the SDK then follows the app and device.
   final String? locale;
 
+  /// The set-up of each wallet the checkout can take.
+  final CheckoutWallets wallets;
+
+  /// Whether the checkout takes [wallet] for this intent: it is in
+  /// [methods] and the session carries its set-up.
+  bool offers(WalletKind wallet) =>
+      methods.contains(wallet.method) &&
+      switch (wallet) {
+        WalletKind.applePay => wallets.applePay != null,
+        WalletKind.googlePay => wallets.googlePay != null,
+      };
+
   bool get isOpen => state == 'open';
   bool get isClosed => state == 'settled' || state == 'authorized' || state == 'expired' || state == 'cancelled';
 
@@ -190,6 +292,7 @@ class CheckoutSession {
           const [],
       savedCardSecurityCode: SavedCardSecurityCode.parse(j['savedCardSecurityCode']),
       locale: j['locale'] as String?,
+      wallets: CheckoutWallets.fromJson(j['wallets']),
     );
   }
 }

@@ -45,6 +45,8 @@ const stringsEn = <String, String>{
   'error.timeout': 'The payment is still being processed. Check with the merchant before paying again.',
   'error.challenge_unavailable': 'The bank authentication page could not be opened.',
   'error.challenge_cancelled': 'Bank authentication was cancelled. Try again to complete the payment.',
+  'error.wallet_cancelled': 'The payment was cancelled. Try again or choose another way to pay.',
+  'error.wallet_unavailable': "This way to pay isn't available right now. Choose another one.",
   'error.generic': "The payment couldn't be completed. Try again.",
   'currency.GBP': '£',
   'currency.EUR': '€',

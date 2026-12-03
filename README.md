@@ -169,6 +169,81 @@ Rules:
   customer. The `PesaCheckoutException` has status 400 and `field`
   `savedCard.token`. Show the card fields.
 
+## Apple Pay and Google Pay
+
+The checkout offers a wallet when the intent allows it. The session then
+lists `apple_pay` or `google_pay` in `methods` and carries its set-up in
+`wallets`. `session.offers(WalletKind.applePay)` checks both. The SDK
+shows the platform's own sheet, sends the wallet's token to the
+checkout, and follows the attempt as `payWithCard` does, 3-D Secure
+included.
+
+Set up Apple Pay (iOS):
+
+1. Create an Apple Pay merchant ID (`merchant.…`) in your Apple
+   developer account.
+2. In Xcode, add the Apple Pay capability to the Runner target and tick
+   the merchant ID. This adds the `com.apple.developer.in-app-payments`
+   entitlement.
+3. Pass the merchant ID: `PesaCheckout(pins: pins, applePayMerchantId: 'merchant.com.example')`.
+   Without it, Apple Pay is never offered.
+4. You need no new Apple certificate for in-app Apple Pay when the
+   gateway already holds the Payment Processing key for this merchant ID.
+
+Set up Google Pay (Android):
+
+1. The plugin adds `com.google.android.gms:play-services-wallet` and the
+   `com.google.android.gms.wallet.api.enabled` manifest entry. You add
+   nothing.
+2. Sessions in `TEST` use Google's test environment. Before you go live,
+   ask Google for production access in the
+   [Google Pay & Wallet Console](https://pay.google.com/business/console)
+   for your app. Production sessions carry your Google merchant ID in
+   `wallets.googlePay.merchantId`.
+
+Show the button and pay:
+
+```dart
+final session = await checkout.session(intentId, clientSecret);
+final wallet = Platform.isIOS ? WalletKind.applePay : WalletKind.googlePay;
+final showWallet = await checkout.canPayWithWallet(session, wallet);
+
+Column(children: [
+  if (showWallet) PesaWalletButton(wallet: wallet, onPressed: busy ? null : payWithWallet),
+  // ... the card form
+]);
+
+Future<void> payWithWallet() async {
+  try {
+    final r = await checkout.payWithWallet(intentId, clientSecret, wallet, email: emailText);
+    // Same as payWithCard: r.isSuccess, r.isDeclined, r.failureReason.
+  } on PesaCheckoutException catch (e) {
+    if (e.code == 'wallet_cancelled') return; // The customer closed the sheet. Show nothing.
+    // wallet_unavailable: hide the button and offer the card form.
+  }
+}
+```
+
+- `PesaWalletButton` draws `PKPaymentButton` on iOS and Google's
+  `PayButton` on Android. It draws nothing on the other platform. `dark:
+  false` gives the white button. A null `onPressed` dims it.
+- `canPayWithWallet` is true only when the session offers the wallet and
+  the device can pay with it.
+- Pass `email` when `session.needsEmail` is true. It goes as the payer's
+  email.
+- The SDK sends the billing name and country from the wallet. The name
+  goes with spaces collapsed and cut to 26 characters. A name shorter
+  than 3 characters is refused with `field` `payer.name`.
+- The SDK never logs or keeps the wallet token.
+  `WalletAuthorization.toString()` leaves it out.
+- In tests, pass your own `PesaWalletSheet` as `PesaCheckout(walletSheet: …)`.
+- Android apps that embed Flutter in their own activity (add-to-app,
+  `FlutterFragment`) must forward `onActivityResult` to Flutter. Without
+  it, Google Pay's answer never reaches the SDK.
+- If Android destroys the activity while the Google Pay sheet is open,
+  the payment is not made and `payWithWallet` throws
+  `wallet_unavailable`.
+
 ## Language
 
 The SDK shows its text in English, French, Canadian French and
@@ -268,6 +343,8 @@ sit on a small white chip so they read on a dark surface too.
 | `timeout` | No final state before the poll limit. |
 | `challenge_unavailable` | The 3-D Secure page could not be shown (no navigator, or the presenter returned `false`). |
 | `challenge_cancelled` | The customer closed the 3-D Secure page before it finished. |
+| `wallet_cancelled` | The customer closed the Apple Pay or Google Pay sheet without paying. Nothing was sent. |
+| `wallet_unavailable` | The checkout does not offer that wallet for this intent, the device cannot show it, or another wallet payment is still running. |
 
 ## Certificate pins
 
@@ -306,7 +383,21 @@ Rules:
   only. It never caches the card. A saved card goes as its token, with
   the security code when one was typed.
 
-Apple Pay and Google Pay (`payWithWallet`) arrive in the next release.
+## Fraud signals
+
+- The SDK sends a device ID with each card payment. Pesa's fraud checks use
+  it to count the cards tried from one device.
+- The ID is a random UUID. The plugin makes it once and keeps it in the
+  app's storage: `SharedPreferences` on Android, `UserDefaults` on iOS.
+- The ID names this install of the app. It is not a hardware ID or the
+  advertising ID. It is not used to track the customer across apps.
+  Removing the app removes it.
+- To send no device ID, set `PesaCheckout(pins: pins, fraudSignals: false)`.
+  Pesa then has less data to stop card testing in your app.
+- The plugin's iOS privacy manifest declares the `UserDefaults` reason
+  `CA92.1` and the Device ID data type. Google Play: declare "Device or
+  other IDs", collected for fraud prevention, in the Data safety form.
+  Check both against the stores' current rules.
 
 ## For AI agents
 

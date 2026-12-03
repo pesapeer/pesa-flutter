@@ -45,6 +45,8 @@ const stringsZhHans = <String, String>{
   'error.timeout': '付款仍在处理中。再次付款前，请先向商家确认。',
   'error.challenge_unavailable': '无法打开银行验证页面。',
   'error.challenge_cancelled': '银行验证已取消，请重试以完成付款。',
+  'error.wallet_cancelled': '付款已取消。请重试或选择其他付款方式。',
+  'error.wallet_unavailable': '此付款方式暂时不可用，请选择其他付款方式。',
   'error.generic': '无法完成付款，请重试。',
   'currency.GBP': '£',
   'currency.EUR': '€',

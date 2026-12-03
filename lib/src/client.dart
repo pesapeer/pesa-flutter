@@ -2,15 +2,18 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' show Locale;
 
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter/widgets.dart' show GlobalKey, NavigatorState;
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 
 import 'card.dart';
 import 'challenge.dart';
+import 'device_id.dart';
 import 'l10n/pesa_checkout_strings.dart';
 import 'models.dart';
 import 'pinning.dart';
+import 'wallet.dart';
 
 /// Talks to the checkout edge for one app. Create one and keep it.
 class PesaCheckout {
@@ -28,6 +31,14 @@ class PesaCheckout {
   /// [PesaChallengeSurface.browser] is the system's in-app browser, or the
   /// auth session [openBrowser] launches. [challenge] replaces both with a
   /// [PesaChallengePresenter] of your own.
+  ///
+  /// [fraudSignals] sends the install's random device ID with each payment,
+  /// so that Pesa's fraud checks can count the cards tried from one device.
+  /// Set it to false to send none. See "Fraud signals" in README.md.
+  ///
+  /// [applePayMerchantId] is the app's Apple Pay merchant ID
+  /// (`merchant.…`); Apple Pay is not offered without it. [walletSheet]
+  /// replaces the platform's wallet sheet (tests).
   PesaCheckout({
     String checkoutUrl = 'https://checkout.pesa.co',
     List<String> pins = const [],
@@ -40,7 +51,13 @@ class PesaCheckout {
     int pollTries = 60,
     Duration challengeCeiling = const Duration(minutes: 5),
     Locale? locale,
+    bool fraudSignals = true,
+    String? applePayMerchantId,
+    PesaWalletSheet? walletSheet,
   })  : _base = Uri.parse(checkoutUrl),
+        _fraudSignals = fraudSignals,
+        _applePayMerchantId = applePayMerchantId,
+        _walletSheet = walletSheet ?? const PesaNativeWalletSheet(),
         _pollInterval = pollInterval,
         _pollTries = pollTries,
         _challengeCeiling = challengeCeiling,
@@ -57,6 +74,11 @@ class PesaCheckout {
   final Duration _challengeCeiling;
   final PesaChallengePresenter _challenge;
   final Locale? _locale;
+  final bool _fraudSignals;
+  final String? _applePayMerchantId;
+  final PesaWalletSheet _walletSheet;
+  bool _walletBusy = false;
+  Future<String?>? _deviceId;
   String? _sessionLocale;
 
   PesaCheckoutStrings get _strings => PesaCheckoutStrings.pick(locale: _locale, sessionLocale: _sessionLocale);
@@ -144,6 +166,8 @@ class PesaCheckout {
     };
     final http.Response res;
     try {
+      final deviceId = _fraudSignals ? await (_deviceId ??= loadDeviceId()) : null;
+      if (deviceId != null) body['deviceId'] = deviceId;
       res = await _send(() => _http.post(_url(intentId, '/card'),
           headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
           body: jsonEncode(body)));
@@ -156,11 +180,89 @@ class PesaCheckout {
     return _follow(intentId, clientSecret, first);
   }
 
-  /// Apple Pay / Google Pay. Phase 2: the wallet token goes to
-  /// `POST /c/{intent}/wallet`.
-  Future<CheckoutResult> payWithWallet(String intentId, String clientSecret, WalletKind wallet) {
-    // TODO(phase 2): native sheets (PassKit / Google Pay API) and the wallet route.
-    throw UnimplementedError('Wallet payments arrive in the next release.');
+  /// Whether to show [wallet]'s button: the checkout offers it for
+  /// [session] and this device can pay with it. Apple Pay also needs
+  /// `applePayMerchantId`.
+  ///
+  /// Throws [PesaCheckoutException] `wallet_unavailable` when the sheet
+  /// fails with anything other than a [PesaCheckoutException].
+  Future<bool> canPayWithWallet(CheckoutSession session, WalletKind wallet) async {
+    if (!session.offers(wallet)) return false;
+    try {
+      return await _walletSheet.isAvailable(wallet, session, applePayMerchantId: _applePayMerchantId);
+    } on PesaCheckoutException {
+      rethrow;
+    } catch (_) {
+      throw _fail('wallet_unavailable');
+    }
+  }
+
+  /// Pays with Apple Pay or Google Pay: shows the wallet's sheet, sends the
+  /// wallet's token to the checkout and follows the attempt to an outcome
+  /// as [payWithCard] does.
+  ///
+  /// Throws [PesaCheckoutException] `wallet_unavailable` when the checkout
+  /// does not offer [wallet], the platform cannot show it, or another
+  /// wallet payment is still running; `wallet_cancelled` when the payer
+  /// closed the sheet. [email] goes as the payer's email; ask for it when
+  /// the session `needsEmail`.
+  Future<CheckoutResult> payWithWallet(
+    String intentId,
+    String clientSecret,
+    WalletKind wallet, {
+    String? email,
+  }) async {
+    if (_walletBusy) throw _fail('wallet_unavailable');
+    _walletBusy = true;
+    try {
+      final s = await session(intentId, clientSecret);
+      if (!s.offers(wallet)) throw _fail('wallet_unavailable');
+      final WalletAuthorization? auth;
+      try {
+        auth = await _walletSheet.authorize(wallet, s, applePayMerchantId: _applePayMerchantId);
+      } on PesaCheckoutException {
+        rethrow;
+      } on PlatformException catch (e) {
+        throw _fail('wallet_unavailable', detail: e.code);
+      } catch (_) {
+        // MissingPluginException, or anything odd from the native side: no
+        // detail, as it could carry what the sheet returned.
+        throw _fail('wallet_unavailable');
+      }
+      if (auth == null) throw _fail('wallet_cancelled');
+      final body = <String, Object?>{
+        'clientSecret': clientSecret,
+        'wallet': wallet.method,
+        'token': auth.token,
+        'payer': {
+          'name': _payerName(auth.payerName),
+          'country': auth.payerCountry.trim().toUpperCase(),
+          if (email != null && email.trim().isNotEmpty) 'email': email.trim(),
+        },
+        if (auth.cardBrand.isNotEmpty && auth.cardLast4.isNotEmpty)
+          'card': {'brand': auth.cardBrand, 'last4': auth.cardLast4},
+      };
+      final http.Response res;
+      try {
+        final deviceId = _fraudSignals ? await (_deviceId ??= loadDeviceId()) : null;
+        if (deviceId != null) body['deviceId'] = deviceId;
+        res = await _send(() => _http.post(_url(intentId, '/wallet'),
+            headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+            body: jsonEncode(body)));
+      } finally {
+        body.clear();
+      }
+      final first = _readSession(res);
+      return await _follow(intentId, clientSecret, first);
+    } finally {
+      _walletBusy = false;
+    }
+  }
+
+  /// The gateway takes 3 to 26 characters: whitespace collapsed, then cut.
+  static String _payerName(String name) {
+    final collapsed = name.trim().replaceAll(RegExp(r'\s+'), ' ');
+    return String.fromCharCodes(collapsed.runes.take(26)).trimRight();
   }
 
   Future<CheckoutResult> _follow(String intentId, String clientSecret, CheckoutSession first) async {

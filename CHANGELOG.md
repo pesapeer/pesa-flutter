@@ -1,5 +1,23 @@
-## Unreleased
+## 0.5.0
 
+- Apple Pay and Google Pay. `payWithWallet` shows the platform's sheet
+  (PassKit on iOS, the Google Pay API on Android), sends the wallet's
+  token to the checkout and follows the attempt as `payWithCard` does.
+  `canPayWithWallet` says whether to show the button, and
+  `PesaWalletButton` draws `PKPaymentButton` or Google's `PayButton`.
+  The session now reads `wallets` (`ApplePayConfig`, `GooglePayConfig`)
+  and `offers(WalletKind)`. Apple Pay needs
+  `PesaCheckout(applePayMerchantId:)` and the
+  `com.apple.developer.in-app-payments` entitlement. New error codes
+  `wallet_cancelled` and `wallet_unavailable`. The Android plugin now
+  depends on `com.google.android.gms:play-services-wallet` 20.0.0. See
+  "Apple Pay and Google Pay" in README.md.
+
+- Fraud signals. The SDK sends a random per-install device ID as `deviceId`
+  with each card and saved-card payment. The plugin keeps it in
+  `SharedPreferences` (Android) and `UserDefaults` (iOS).
+  `PesaCheckout(fraudSignals: false)` turns it off. The iOS privacy
+  manifest declares it. See "Fraud signals" in README.md.
 - The in-app 3-D Secure page no longer has a title: the bank's page has
   its own heading. It shows "Connecting to your bank…" until that page
   has loaded, and its close button (and the system back button) asks
